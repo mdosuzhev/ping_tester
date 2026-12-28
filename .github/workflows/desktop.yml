@@ -1,0 +1,106 @@
+name: Desktop installers
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ping-test-desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    timeout-minutes: 25
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - run: python -m pip install -r requirements-desktop.txt
+      - run: python -m unittest discover -s tests
+      - run: python branding/build_icons.py
+      - run: python -m PyInstaller --noconfirm --clean --onefile --windowed --name PingTest --icon branding/PingTest.ico --add-data "branding/PingTest.png:branding" desktop.py
+      - name: Test the frozen Windows executable
+        shell: pwsh
+        run: |
+          $process = Start-Process dist/PingTest.exe -ArgumentList '--smoke-test' -PassThru -Wait
+          if ($process.ExitCode -ne 0) { throw "Ping Test smoke test failed ($($process.ExitCode))" }
+      - name: Build and install Setup.exe
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { throw 'Inno Setup 6 is missing' }
+          & $iscc PingTest.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $target = Join-Path $env:RUNNER_TEMP 'Ping Test'
+          $setup = Start-Process dist/PingTest-Windows-x64-Setup.exe -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$target`"" -PassThru -Wait
+          if ($setup.ExitCode -ne 0) { throw "Installation failed ($($setup.ExitCode))" }
+          $app = Start-Process "$target/PingTest.exe" -ArgumentList '--smoke-test' -PassThru -Wait
+          if ($app.ExitCode -ne 0) { throw "Installed application failed ($($app.ExitCode))" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows-x64
+          path: dist/PingTest-Windows-x64-Setup.exe
+          if-no-files-found: error
+
+  macos:
+    timeout-minutes: 25
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - run: python -m pip install -r requirements-desktop.txt
+      - run: python -m unittest discover -s tests
+      - run: python branding/build_icons.py
+      - name: Build ARM64 app
+        run: |
+          test "$(uname -m)" = arm64
+          python -m PyInstaller --noconfirm --clean --windowed --name 'Ping Test' --target-architecture arm64 --osx-bundle-identifier local.PingTest --icon branding/PingTest.icns --add-data "branding/PingTest.png:branding" desktop.py
+          /usr/libexec/PlistBuddy -c 'Add :LSUIElement bool true' 'dist/Ping Test.app/Contents/Info.plist'
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 1.0.0' 'dist/Ping Test.app/Contents/Info.plist'
+          codesign --force --sign - 'dist/Ping Test.app'
+          codesign --verify --deep --strict 'dist/Ping Test.app'
+          test "$(lipo -archs 'dist/Ping Test.app/Contents/MacOS/Ping Test')" = arm64
+      - name: Build DMG and test the mounted app
+        run: |
+          mkdir image
+          ditto 'dist/Ping Test.app' 'image/Ping Test.app'
+          ln -s /Applications image/Applications
+          hdiutil create -volname 'Ping Test' -srcfolder image -format UDZO -ov dist/PingTest-macOS-arm64.dmg
+          mount_dir="$(mktemp -d)"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount_dir" dist/PingTest-macOS-arm64.dmg
+          trap 'hdiutil detach "$mount_dir"' EXIT
+          "$mount_dir/Ping Test.app/Contents/MacOS/Ping Test" --smoke-test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macOS-arm64
+          path: dist/PingTest-macOS-arm64.dmg
+          if-no-files-found: error
+
+  release:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if gh release view v1.0.0 >/dev/null 2>&1; then exit 0; fi
+          gh release create v1.0.0 --target "$GITHUB_SHA" --title "Ping Test 1.0.0" --notes "Windows x64 без подписи, macOS ARM64 с локальной подписью без нотарификации." dist/*.exe dist/*.dmg
+          gh release view v1.0.0 --json assets,url --jq '.url, (.assets[] | [.name,.size,.url] | @tsv)'
