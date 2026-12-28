@@ -51,7 +51,7 @@ jobs:
 
   macos:
     timeout-minutes: 25
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -86,21 +86,55 @@ jobs:
           path: dist/PingTest-macOS-arm64.dmg
           if-no-files-found: error
 
-  release:
+  publish-windows:
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-    needs: [windows, macos]
+    needs: windows
     runs-on: ubuntu-latest
+    concurrency: ping-test-publication
     permissions:
       contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
+          name: Windows-x64
           path: dist
-          merge-multiple: true
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          if gh release view v1.0.0 >/dev/null 2>&1; then exit 0; fi
-          gh release create v1.0.0 --target "$GITHUB_SHA" --title "Ping Test 1.0.0" --notes "Windows x64 без подписи, macOS ARM64 с локальной подписью без нотарификации." dist/*.exe dist/*.dmg
-          gh release view v1.0.0 --json assets,url --jq '.url, (.assets[] | [.name,.size,.url] | @tsv)'
+          tag=v1.0.0
+          if gh release view "$tag" >/dev/null 2>&1; then
+            test "$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha)" = "$GITHUB_SHA" || exit 0
+            if ! gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fxq "$(basename dist/*.exe)"; then
+              gh release upload "$tag" dist/*.exe
+            fi
+          else
+            gh release create "$tag" --target "$GITHUB_SHA" --title "Ping Test 1.0.0" --notes "Скачайте Setup.exe для Windows x64 или DMG для Mac с Apple Silicon. Файлы добавляются по мере проверки. Установщик Windows без цифровой подписи. macOS — локальная подпись без нотарификации Apple." dist/*.exe
+          fi
+          gh release view "$tag" --json assets,url --jq '.url, (.assets[] | [.name,.size,.url] | @tsv)'
+  publish-macos:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: macos
+    runs-on: ubuntu-latest
+    concurrency: ping-test-publication
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: macOS-arm64
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag=v1.0.0
+          if gh release view "$tag" >/dev/null 2>&1; then
+            test "$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha)" = "$GITHUB_SHA" || exit 0
+            if ! gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fxq "$(basename dist/*.dmg)"; then
+              gh release upload "$tag" dist/*.dmg
+            fi
+          else
+            gh release create "$tag" --target "$GITHUB_SHA" --title "Ping Test 1.0.0" --notes "Скачайте Setup.exe для Windows x64 или DMG для Mac с Apple Silicon. Файлы добавляются по мере проверки. Установщик Windows без цифровой подписи. macOS — локальная подпись без нотарификации Apple." dist/*.dmg
+          fi
+          gh release view "$tag" --json assets,url --jq '.url, (.assets[] | [.name,.size,.url] | @tsv)'
