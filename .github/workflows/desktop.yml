@@ -3,6 +3,7 @@ name: Desktop installers
 on:
   push:
     branches: [main]
+    paths-ignore: ['.github/workflows/universal.yml', '.github/workflows/desktop.yml']
   workflow_dispatch:
 
 permissions:

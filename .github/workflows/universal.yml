@@ -1,0 +1,67 @@
+name: Universal Mac installer
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/universal.yml']
+permissions:
+  contents: read
+jobs:
+  macos:
+    timeout-minutes: 25
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install signed universal Python
+        run: |
+          curl -fLsS https://www.python.org/ftp/python/3.12.10/python-3.12.10-macos11.pkg -o "$RUNNER_TEMP/python.pkg"
+          pkgutil --check-signature "$RUNNER_TEMP/python.pkg" | grep 'Developer ID Installer: Python Software Foundation (DJ3H93M7VJ)'
+          sudo installer -pkg "$RUNNER_TEMP/python.pkg" -target /
+          /Library/Frameworks/Python.framework/Versions/3.12/bin/python3 -m venv "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - run: python -m pip install -r requirements-desktop.txt
+      - run: python -m unittest discover -s tests
+      - name: Build universal app
+        run: |
+          python -m PyInstaller --noconfirm --clean --windowed --name 'Ping Test' --target-architecture universal2 --osx-bundle-identifier local.PingTest --icon branding/PingTest.icns --add-data "branding/PingTest.png:branding" desktop.py
+          /usr/libexec/PlistBuddy -c 'Add :LSUIElement bool true' 'dist/Ping Test.app/Contents/Info.plist'
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleShortVersionString 1.0.0' 'dist/Ping Test.app/Contents/Info.plist'
+          codesign --force --sign - 'dist/Ping Test.app'
+          codesign --verify --deep --strict 'dist/Ping Test.app'
+          lipo -verify_arch arm64 x86_64 'dist/Ping Test.app/Contents/MacOS/Ping Test'
+          find 'dist/Ping Test.app/Contents/Frameworks' -type f -print0 | while IFS= read -r -d '' binary; do
+            if file "$binary" | grep -q 'Mach-O'; then lipo -verify_arch arm64 x86_64 "$binary"; fi
+          done
+      - name: Build DMG and test the mounted app
+        run: |
+          mkdir image
+          ditto 'dist/Ping Test.app' 'image/Ping Test.app'
+          ln -s /Applications image/Applications
+          hdiutil create -volname 'Ping Test' -srcfolder image -format UDZO -ov dist/PingTest-macOS-universal.dmg
+          mount_dir="$(mktemp -d)"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount_dir" dist/PingTest-macOS-universal.dmg
+          trap 'hdiutil detach "$mount_dir"' EXIT
+          "$mount_dir/Ping Test.app/Contents/MacOS/Ping Test" --smoke-test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macOS-universal
+          path: dist/PingTest-macOS-universal.dmg
+          if-no-files-found: error
+
+  publish:
+    needs: macos
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: macOS-universal
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/v1.0.0" --jq .object.sha)" = "87752995892d45f6af56bed33123b7dae1733730"
+          test "$(gh api "repos/$GH_REPO/compare/v1.0.0...$GITHUB_SHA" --jq '[.files[].filename | select(startswith(".github/workflows/") | not)] | length')" = 0
+          gh release upload v1.0.0 dist/*.dmg
+          gh release view v1.0.0 --json assets --jq '.assets[] | [.name,.size,.url] | @tsv'
